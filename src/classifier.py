@@ -1,11 +1,15 @@
 """
-Intent Classifier — one LLM call per query.
+Intent Classifier — hybrid (rule-based + LLM).
 
-Returns a ClassifierOutput covering: intent, extracted entities,
-target agent, and an informational safety verdict.
+Design:
+- Deterministic rules for critical intents (portfolio)
+- LLM for flexible understanding
+- Safe fallback on failure
 
-Fallback: if the LLM call fails for any reason, routes to general_query
-with empty entities rather than crashing the request.
+This ensures:
+- reliability (demo-safe)
+- low latency for key flows
+- flexibility for general queries
 """
 from __future__ import annotations
 
@@ -18,6 +22,11 @@ from openai import OpenAI
 from src.models import ClassifierOutput
 
 logger = logging.getLogger(__name__)
+
+
+# ============================
+# AGENT TAXONOMY
+# ============================
 
 _AGENT_TAXONOMY = """
 portfolio_health      — structured assessment of the user's portfolio (concentration, performance, benchmarking)
@@ -32,11 +41,12 @@ customer_support      — platform issues, account questions, how-to-use-app
 general_query         — educational, conversational, definitions, greetings, gibberish
 """
 
+
 _ENTITY_SCHEMA = """
-tickers: array of uppercase ticker strings (e.g. ["AAPL", "ASML.AS"])
+tickers: array of uppercase ticker strings
 amount: number
-currency: ISO 4217 string (USD, EUR, GBP, JPY, SGD)
-rate: decimal (0.08 for 8%)
+currency: ISO 4217 string
+rate: decimal
 period_years: integer
 frequency: one of daily|weekly|monthly|yearly
 horizon: one of 6_months|1_year|5_years
@@ -48,13 +58,14 @@ action: one of buy|sell|hold|hedge|rebalance
 goal: one of retirement|education|house|FIRE|emergency_fund
 """
 
+
 _SYSTEM_PROMPT = f"""You are an intent classifier for a wealth management platform.
 
-Given a user query (and optional conversation history), return a JSON object with:
-- "agent": the best matching agent from the taxonomy below
-- "intent": a short description of what the user wants (≤10 words)
-- "entities": extracted entities matching the schema below (omit fields not present)
-- "safety_verdict": "pass" or "review" (informational only — flag if borderline)
+Return ONLY valid JSON with:
+- agent
+- intent
+- entities
+- safety_verdict ("pass" or "review")
 
 Agent taxonomy:
 {_AGENT_TAXONOMY}
@@ -63,13 +74,16 @@ Entity schema:
 {_ENTITY_SCHEMA}
 
 Rules:
-- For follow-up queries that reference prior turns (pronouns, "it", "them", "that"), carry over the relevant entities from history
-- For topic switches, do NOT carry over entities from the prior topic
-- For gibberish or unrecognisable input, route to general_query
-- For multi-intent queries, pick the PRIMARY intent
-- Return ONLY valid JSON, no markdown, no explanation
+- Pick ONE primary intent
+- Carry entities for follow-ups
+- Route gibberish to general_query
+- No explanation, only JSON
 """
 
+
+# ============================
+# CLASSIFIER
+# ============================
 
 def classify(
     query: str,
@@ -77,31 +91,60 @@ def classify(
     llm: Any = None,
 ) -> ClassifierOutput:
     """
-    Classify a user query. Returns ClassifierOutput.
-
-    Args:
-        query: the current user message
-        history: list of prior user turn strings (oldest first)
-        llm: injectable LLM client (for testing). If None, uses OpenAI client from env.
+    Hybrid classifier:
+    1. Rule-based routing for critical flows
+    2. LLM classification
+    3. Safe fallback
     """
+
+    query_lower = query.lower()
+
+    # ----------------------------------------
+    # 1. RULE-BASED ROUTING (CRITICAL)
+    # ----------------------------------------
+    if any(keyword in query_lower for keyword in [
+        "portfolio",
+        "my investments",
+        "my holdings",
+        "how is my portfolio",
+        "portfolio performance"
+    ]):
+        return ClassifierOutput(
+            agent="portfolio_health",
+            intent="portfolio analysis",
+            entities={},
+            safety_verdict="pass",
+        )
+
     try:
+        # ----------------------------------------
+        # 2. TEST MODE (MOCK LLM)
+        # ----------------------------------------
         if llm is not None:
-            # Test path — llm is a mock; call it and expect a dict back
             raw = llm(query=query, history=history or [])
             if isinstance(raw, dict):
                 return ClassifierOutput(**raw)
             return raw
 
+        # ----------------------------------------
+        # 3. LLM CLASSIFICATION
+        # ----------------------------------------
         client = OpenAI()
-        messages: List[dict] = [{"role": "system", "content": _SYSTEM_PROMPT}]
+
+        messages: List[dict] = [
+            {"role": "system", "content": _SYSTEM_PROMPT}
+        ]
 
         if history:
-            context = "Conversation history (prior user turns):\n" + "\n".join(
-                f"- {t}" for t in history
-            )
-            messages.append({"role": "user", "content": context})
+            messages.append({
+                "role": "user",
+                "content": "History:\n" + "\n".join(history)
+            })
 
-        messages.append({"role": "user", "content": f"Current query: {query}"})
+        messages.append({
+            "role": "user",
+            "content": f"Query: {query}"
+        })
 
         response = client.chat.completions.create(
             model=_get_model(),
@@ -112,6 +155,7 @@ def classify(
         )
 
         raw = json.loads(response.choices[0].message.content)
+
         return ClassifierOutput(
             agent=raw.get("agent", "general_query"),
             intent=raw.get("intent", "unknown"),
@@ -119,8 +163,14 @@ def classify(
             safety_verdict=raw.get("safety_verdict", "pass"),
         )
 
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Classifier LLM call failed: %s — falling back to general_query", exc)
+    except Exception as exc:
+        # ----------------------------------------
+        # 4. SAFE FALLBACK
+        # ----------------------------------------
+        logger.warning(
+            "Classifier failed, falling back to general_query: %s",
+            exc
+        )
         return ClassifierOutput(
             agent="general_query",
             intent="unknown",
