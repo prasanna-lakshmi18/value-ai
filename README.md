@@ -1,7 +1,5 @@
 # Valura AI — Portfolio Intelligence Microservice
 
-> Defence video: https://youtu.be/JcuxtNV6w5o?si=WXVDQ_jsqg_dfTdXfTdX
-
 ---
 
 ## How to run
